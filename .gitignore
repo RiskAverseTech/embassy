@@ -36,9 +36,9 @@ ledger.jsonl
 outbox/
 inbox.jsonl
 
-# npm lockfile (this repo uses pnpm)
-package-lock.json
-
 # ledger sidecar and lock
 *.head
 *.lock
+
+# scratch build made by src/package.test.ts
+.build-test-*/

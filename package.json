@@ -1,10 +1,10 @@
 {
   "name": "the-embassy",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "A scoped translation relay between human-space and agent-space \u2014 any agent network, one charter",
-  "main": "src/cli.ts",
+  "main": "dist/cli.js",
   "bin": {
-    "embassy": "src/cli.ts"
+    "embassy": "dist/cli.js"
   },
   "scripts": {
     "embassy": "ts-node src/cli.ts",
@@ -12,10 +12,11 @@
     "doctor": "ts-node src/cli.ts doctor",
     "bulletin": "ts-node src/cli.ts bulletin",
     "ledger": "ts-node src/cli.ts ledger",
-    "test": "ts-node src/wall.test.ts && ts-node src/relay.test.ts && ts-node src/adapters.test.ts",
+    "test": "ts-node src/wall.test.ts && ts-node src/relay.test.ts && ts-node src/adapters.test.ts && ts-node src/integrity.test.ts && ts-node src/package.test.ts",
     "typecheck": "tsc --noEmit",
-    "build": "tsc",
-    "v1": "ts-node legacy/embassy-v1.ts"
+    "build": "tsc -p tsconfig.build.json",
+    "v1": "ts-node legacy/embassy-v1.ts",
+    "prepare": "npm run build"
   },
   "keywords": [
     "ai",
@@ -44,5 +45,14 @@
   },
   "engines": {
     "node": ">=20"
-  }
+  },
+  "files": [
+    "dist",
+    "CHARTER.md",
+    "SOUL.md",
+    "FRAMEWORK.md",
+    "README.md",
+    "LICENSE",
+    "examples"
+  ]
 }

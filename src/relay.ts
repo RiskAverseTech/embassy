@@ -52,6 +52,14 @@ export class BodyTooLong extends Error {
   }
 }
 
+/** The ledger no longer matches its own hashes or its recorded head, so nothing is sent from it. */
+export class LedgerUntrusted extends Error {
+  constructor(reason: string) {
+    super(`the ledger does not verify (${reason}) — nothing sent. Run: embassy ledger verify`);
+    this.name = "LedgerUntrusted";
+  }
+}
+
 export class RateExceeded extends Error {
   constructor(edge: Edge, used: number) {
     super(`'${edge.id}' is at its charter rate (${used}/${edge.rate!.count} per ${edge.rate!.per}) — nothing sent`);
@@ -245,13 +253,27 @@ export class Embassy {
     return this.ledger.recordDelivery(crossing.id, { ok: true, ref: ref.url });
   }
 
-  /** Resend a recorded crossing's exact body. No re-render, no new crossing. */
+  /**
+   * Resend a recorded crossing's exact body. No re-render, no new crossing.
+   *
+   * Everything is decided under the lock, so two redelivers cannot both find
+   * the crossing undelivered. And the body is only sent if the record still
+   * verifies: the chain against its head, and this crossing against its own
+   * hashes. An edited ledger is not allowed to speak in the Embassy's name.
+   */
   async redeliver(id: string): Promise<DeliveryEntry> {
-    const crossing = this.ledger.find(id);
-    if (!crossing) throw new Error(`no crossing '${id}'`);
-    if (this.ledger.deliveryOf(id)) throw new Error(`crossing '${id}' was already delivered`);
-    const to = this.#charter.assertWritable(crossing.to);
-    return this.#serial(() => this.ledger.withLock(() => this.#deliver(crossing, to)));
+    return this.#serial(() =>
+      this.ledger.withLock(async () => {
+        if (!this.ledger.find(id)) throw new Error(`no crossing '${id}'`);
+        const chain = this.ledger.verifyChain();
+        if (!chain.ok) throw new LedgerUntrusted(chain.reason ?? "chain broken");
+        const check = this.ledger.verify(id);
+        if (!check.ok || !check.crossing) throw new LedgerUntrusted(`crossing '${id}': ${check.reason}`);
+        if (this.ledger.deliveryOf(id)) throw new Error(`crossing '${id}' was already delivered`);
+        const to = this.#charter.assertWritable(check.crossing.to);
+        return this.#deliver(check.crossing, to);
+      })
+    );
   }
 
   /**
@@ -303,8 +325,12 @@ export class Embassy {
     if (limit !== null && transform === "verbatim") {
       const footerLen = this.#footerLength(from, to, transform);
       const tooLong = collected.filter((m) => entry(m).length + footerLen > limit);
-      for (const m of tooLong) {
-        if (!this.dryRun) this.ledger.recordRefusal({ from: fromIds, to: toId, sources: [m.id], reason: `source ${entry(m).length} > ${limit} incl. footer` });
+      if (tooLong.length && !this.dryRun) {
+        await this.ledger.withLock(async () => {
+          for (const m of tooLong) {
+            this.ledger.recordRefusal({ from: fromIds, to: toId, sources: [m.id], reason: `source ${entry(m).length} > ${limit} incl. footer` });
+          }
+        });
       }
       usable = collected.filter((m) => !tooLong.includes(m));
       if (!usable.length) throw new BodyTooLong(to, entry(tooLong[0]).length + footerLen, limit);

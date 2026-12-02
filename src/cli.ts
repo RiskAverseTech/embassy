@@ -8,7 +8,7 @@
 import "dotenv/config";
 import { Charter, ScopeViolation, CharterError } from "./charter";
 import { Ledger } from "./ledger";
-import { Embassy, RateExceeded, LedgerLocked, BodyTooLong } from "./relay";
+import { Embassy, RateExceeded, LedgerLocked, LedgerUntrusted, BodyTooLong } from "./relay";
 import { UnknownTransform, loadSoul } from "./transforms";
 import { Adapter, ForgedEdge, NotConfigured } from "./adapters/types";
 import { buildAdapters, lintCharter } from "./adapters/index";
@@ -187,13 +187,23 @@ async function main(): Promise<void> {
         const anchor = rest[1]?.match(/^#?(\d+)[:\s]+([0-9a-f]{8,64})$/i);
         const r = ledger.verifyChain(anchor ? { expect: { seq: parseInt(anchor[1], 10), hash: anchor[2].toLowerCase() } } : {});
         const assurance: Record<typeof r.assurance, string> = {
-          anchored: "✓ matches a delivered anchor — rollback ruled out for everything up to it",
+          anchored: r.anchoredThrough !== null
+            ? `✓ matches a delivered anchor — rollback ruled out through #${r.anchoredThrough}`
+            : "✗ the anchor was not found in this chain",
           signed: "✓ sidecar signed with EMBASSY_LEDGER_KEY — rollback ruled out if the key is held off-host",
           "sidecar-unsigned": "⚠ intact against edits; rollback NOT ruled out (unsigned sidecar) — set EMBASSY_LEDGER_KEY or verify against a delivered anchor: embassy ledger verify N:hash",
           none: "⚠ nothing to compare against",
         };
         console.log(`\n  ${r.ok ? "✓ chain intact" : "✗ chain broken"}  ·  ${r.entries} entries  ·  head #${r.head.seq} ${r.head.hash.slice(0, 16)}`);
         console.log(`  ${assurance[r.assurance]}`);
+        if (r.afterAnchor && r.afterAnchor !== "nothing") {
+          const after: Record<Exclude<typeof r.afterAnchor, "nothing" | null>, string> = {
+            signed: `✓ entries #${(r.anchoredThrough ?? 0) + 1}–#${r.head.seq}, after the anchor, match the signed head file`,
+            "sidecar-unsigned": `⚠ entries #${(r.anchoredThrough ?? 0) + 1}–#${r.head.seq}, after the anchor, rest on the unsigned head file — verify against a newer anchor to cover them`,
+            uncovered: `⚠ entries #${(r.anchoredThrough ?? 0) + 1}–#${r.head.seq}, after the anchor, are NOT covered: there is no head file, so truncation after the anchor cannot be seen — verify against a newer anchor`,
+          };
+          console.log(`  ${after[r.afterAnchor]}`);
+        }
         if (!r.ok) console.log(`  ${r.reason}${r.corruptLines.length ? ` · unparseable lines: ${r.corruptLines.join(", ")}` : ""}`);
         console.log();
         if (!r.ok) process.exitCode = 1;
@@ -270,6 +280,7 @@ main().catch((err) => {
   if (err instanceof BodyTooLong) { console.error(`\n📏 ${msg}\n`); process.exit(3); }
   if (err instanceof CharterError || err instanceof UnknownTransform || err instanceof HomeNotFound) { console.error(`\n📜 charter: ${msg}\n`); process.exit(4); }
   if (err instanceof LedgerLocked) { console.error(`\n🔒 ${msg}\n`); process.exit(1); }
+  if (err instanceof LedgerUntrusted) { console.error(`\n⛔ ledger: ${msg}\n`); process.exit(1); }
   if (err instanceof NotConfigured) { console.error(`\n🔑 ${msg}\n`); process.exit(1); }
   const crossing = (err as any).crossing;
   console.error(`\n✗ ${msg}${crossing ? `\n  crossing ${crossing.id} is recorded but undelivered — embassy redeliver ${crossing.id}` : ""}\n`);

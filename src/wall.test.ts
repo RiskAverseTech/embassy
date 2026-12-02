@@ -489,11 +489,23 @@ test("truncation (rollback) is caught by the head file, and by a delivered ancho
   // An anchor copied from a delivered message (seq + 12-char prefix) also catches it…
   const viaAnchor = ledger.verifyChain({ expect: { seq: before.seq, hash: before.hash.slice(0, 12) } });
   assert.equal(viaAnchor.ok, false);
-  assert.equal(viaAnchor.comparedTo, "anchor");
+  assert.equal(viaAnchor.comparedTo, "anchor+head-file");
 
-  // …while an older anchor that IS in the surviving chain still validates.
+  // …and an older anchor that IS in the surviving chain does not excuse the
+  // truncation: the head file is still compared. (2.0.0 skipped that check
+  // when given an anchor and reported this chain as intact.)
   const older = ledger.all()[1];
-  assert.equal(ledger.verifyChain({ expect: { seq: older.seq, hash: older.hash.slice(0, 12) } }).ok, true);
+  const viaOlder = ledger.verifyChain({ expect: { seq: older.seq, hash: older.hash.slice(0, 12) } });
+  assert.equal(viaOlder.ok, false);
+  assert.equal(viaOlder.anchoredThrough, older.seq, "the anchor itself was found");
+  assert.match(viaOlder.reason!, /truncated or rolled back/);
+
+  // With no head file at all, the older anchor validates what it covers and nothing more.
+  fs.rmSync(ledger.headFile);
+  const anchorOnly = ledger.verifyChain({ expect: { seq: older.seq, hash: older.hash.slice(0, 12) } });
+  assert.equal(anchorOnly.ok, true);
+  assert.equal(anchorOnly.comparedTo, "anchor");
+  assert.equal(anchorOnly.afterAnchor, "nothing");
 });
 
 test("rewriting the head file without the key is detected on a signed ledger", () => {

@@ -242,6 +242,10 @@ Consequences a conforming implementation must respect:
 - Verification accepts an anchor as input: given a sequence number and hash
   copied from a delivered message, the chain either contains it or has been
   rewritten.
+- An anchor vouches for the record up to its own entry, and for nothing
+  after it. Verification with an anchor must still compare the current head
+  to whatever else is available, and must say which entries the anchor does
+  not cover. The newest anchor a verifier holds is the one to use.
 - The footer text itself is not proof — text can imitate text. The anchor
   inside it is. A conforming implementation never claims the footer as
   authentication.
@@ -438,7 +442,7 @@ and how well — and the anchor.
 
 | Mechanism | Specified | Implemented | Verified |
 |---|---|---|---|
-| Charter (reach, edges, routes, rates, constraints) | yes | yes | five adversarial review rounds; 82 tests |
+| Charter (reach, edges, routes, rates, constraints) | yes | yes | five adversarial review rounds, and a sixth after release that found three defects fixed in 2.0.1; 93 tests |
 | Transform (declared per edge; verbatim exact; constraints pre-checked) | yes | yes | tests; live only against one venue |
 | Ledger (chain, sidecar, anchors, charter/constitution hashes) | yes | yes | tests, including tamper cases |
 | Anchor (in every delivery; verification by anchor) | yes | yes | tests |

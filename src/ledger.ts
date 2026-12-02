@@ -26,6 +26,14 @@
  *   copied from a delivered message. The sidecar is on the same host as the
  *   ledger, so it defends against accidents and casual tampering; the
  *   anchors defend against the operator.
+ * - An anchor vouches for the chain UP TO ITS OWN ENTRY and for nothing after
+ *   it. So verifying with an anchor still compares the head to the sidecar,
+ *   and the report says how far the anchor reaches and what the entries
+ *   after it rest on. (2.0.0 skipped the sidecar when given an anchor, and
+ *   could report a chain truncated after an older anchor as intact.)
+ * - Every append takes the cross-process lock, whether or not the caller
+ *   already holds it, so two processes cannot read the same head and fork
+ *   the chain.
  *
  * The ledger is also what enforces rate limits, so a restart does not reset
  * the Embassy's budget. Truncating or deleting the ledger to refill it is
@@ -116,8 +124,16 @@ export interface ChainReport {
   brokenAt: number | null;
   reason: string | null;
   signed: boolean;
-  /** What the chain was compared against: the sidecar head file, an explicit anchor, or nothing. */
-  comparedTo: "anchor" | "head-file" | "none";
+  /** What the chain was compared against: an explicit anchor, the sidecar head file, both, or nothing. */
+  comparedTo: "anchor" | "head-file" | "anchor+head-file" | "none";
+  /** The entry an accepted anchor vouches through; null when no anchor was given or it was not found. */
+  anchoredThrough: number | null;
+  /**
+   * What the entries AFTER the anchor rest on: nothing follows it; the signed
+   * sidecar; the unsigned sidecar; or nothing at all ("uncovered": there is no
+   * head file, so truncation after the anchor cannot be seen). Null without an anchor.
+   */
+  afterAnchor: "nothing" | "signed" | "sidecar-unsigned" | "uncovered" | null;
   /**
    * How strong the rollback guarantee is. `ok` means the chain is internally
    * consistent and matches what it was compared to; `assurance` says whether
@@ -158,6 +174,8 @@ export function crossingId(): string {
 export class Ledger {
   readonly file: string;
   readonly #key: string | null;
+  /** How many times this instance currently holds the cross-process lock (withLock nests). */
+  #held = 0;
 
   constructor(file: string = LEDGER_FILE, key: string | null = process.env.EMBASSY_LEDGER_KEY ?? null) {
     this.file = file;
@@ -192,28 +210,68 @@ export class Ledger {
    * both win: only the one whose rename succeeds proceeds to re-acquire.
    */
   async withLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.#held > 0) {
+      // Already inside this instance's lock: nest rather than wait on ourselves.
+      this.#held++;
+      try { return await fn(); } finally { this.#held--; }
+    }
     const lock = this.file + ".lock";
     let held = false;
     for (let attempt = 0; attempt < 5 && !held; attempt++) {
-      try {
-        fs.writeFileSync(lock, `${process.pid}:${crypto.randomBytes(4).toString("hex")}`, { flag: "wx" });
-        held = true;
-      } catch (err: any) {
-        if (err.code !== "EEXIST") throw err;
-        let age = 0;
-        try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch { continue; }
-        if (age > LOCK_STALE_MS) {
-          const graveyard = `${lock}.stale.${process.pid}.${Date.now()}`;
-          try { fs.renameSync(lock, graveyard); fs.rmSync(graveyard, { force: true }); } catch { /* someone else reclaimed it */ }
-          continue;
-        }
-        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
-      }
+      const state = this.#tryAcquire(lock);
+      if (state === "held") held = true;
+      else if (state === "busy") await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
     }
     if (!held) throw new LedgerLocked(lock);
+    this.#held++;
     try {
       return await fn();
     } finally {
+      this.#held--;
+      fs.rmSync(lock, { force: true });
+    }
+  }
+
+  /** One attempt at the lock file: taken, busy (wait and retry), or a stale lock was just reclaimed (retry now). */
+  #tryAcquire(lock: string): "held" | "busy" | "retry" {
+    try {
+      fs.writeFileSync(lock, `${process.pid}:${crypto.randomBytes(4).toString("hex")}`, { flag: "wx" });
+      return "held";
+    } catch (err: any) {
+      if (err.code !== "EEXIST") throw err;
+      let age = 0;
+      try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch { return "retry"; }
+      if (age > LOCK_STALE_MS) {
+        const graveyard = `${lock}.stale.${process.pid}.${Date.now()}`;
+        try { fs.renameSync(lock, graveyard); fs.rmSync(graveyard, { force: true }); } catch { /* someone else reclaimed it */ }
+        return "retry";
+      }
+      return "busy";
+    }
+  }
+
+  /**
+   * Run a synchronous write under the lock. Used by every append, so a caller
+   * that forgot `withLock` still cannot interleave with another process.
+   * Inside `withLock` it runs directly; otherwise it takes the lock itself,
+   * waiting briefly without yielding (appends are synchronous by design).
+   */
+  #locked<T>(fn: () => T): T {
+    if (this.#held > 0) return fn();
+    const lock = this.file + ".lock";
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    let held = false;
+    for (let attempt = 0; attempt < 40 && !held; attempt++) {
+      const state = this.#tryAcquire(lock);
+      if (state === "held") held = true;
+      else if (state === "busy") Atomics.wait(pause, 0, 0, 25 + attempt * 10);
+    }
+    if (!held) throw new LedgerLocked(lock);
+    this.#held++;
+    try {
+      return fn();
+    } finally {
+      this.#held--;
       fs.rmSync(lock, { force: true });
     }
   }
@@ -318,12 +376,15 @@ export class Ledger {
   // -------------------------------------------------------------------------
 
   #append<T extends Entry>(partial: Omit<T, "seq" | "prev" | "hash" | "schema">): T {
-    const head = this.head();
-    const unsigned = { ...partial, schema: SCHEMA, seq: head.seq + 1, prev: head.hash } as Omit<T, "hash">;
-    const entry = { ...unsigned, hash: this.#digest(canonical(unsigned)) } as T;
-    fs.appendFileSync(this.file, JSON.stringify(entry) + "\n", "utf-8");
-    this.#writeHead({ seq: entry.seq, hash: entry.hash });
-    return entry;
+    // Reading the head and appending must be one step across processes.
+    return this.#locked(() => {
+      const head = this.head();
+      const unsigned = { ...partial, schema: SCHEMA, seq: head.seq + 1, prev: head.hash } as Omit<T, "hash">;
+      const entry = { ...unsigned, hash: this.#digest(canonical(unsigned)) } as T;
+      fs.appendFileSync(this.file, JSON.stringify(entry) + "\n", "utf-8");
+      this.#writeHead({ seq: entry.seq, hash: entry.hash });
+      return entry;
+    });
   }
 
   recordCrossing(fields: {
@@ -409,6 +470,8 @@ export class Ledger {
       signed: this.signed,
       comparedTo: "none",
       assurance: "none",
+      anchoredThrough: null,
+      afterAnchor: null,
     };
 
     if (corrupt.length) {
@@ -437,36 +500,45 @@ export class Ledger {
     report.head = entries.length ? { seq: entries[entries.length - 1].seq, hash: prev } : report.head;
 
     // Rollback detection: a shorter chain is internally consistent, so the
-    // head must be compared to something outside the chain.
+    // head must be compared to something outside the chain. The sidecar head
+    // file is checked whenever it exists, with or without an anchor: an
+    // anchor only vouches for the chain up to its own entry.
     const expect = opts.expect ?? null;
-    const stored = expect ? null : this.storedHead();
+    const stored = this.storedHead();
+    const fail = (reason: string) => {
+      if (report.ok) { report.ok = false; report.reason = reason; }
+    };
+
+    let sidecarChecked = false;
+    if (stored) {
+      sidecarChecked = true;
+      const sigOk = stored.sig === this.#digest(`${stored.seq}:${stored.hash}`);
+      if (!sigOk) fail(`head file signature invalid${this.signed ? " (or wrong key)" : ""}`);
+      else if (stored.seq !== report.head.seq || stored.hash !== report.head.hash) {
+        fail(`chain head #${report.head.seq} does not match recorded head #${stored.seq} — truncated or rolled back`);
+      }
+    }
+
     if (expect) {
-      report.comparedTo = "anchor";
+      report.comparedTo = sidecarChecked ? "anchor+head-file" : "anchor";
       report.assurance = "anchored";
-      const matches = report.head.seq === expect.seq && report.head.hash.startsWith(expect.hash);
       // An anchor from an older delivery legitimately precedes the head; it must appear IN the chain.
       const inChain = entries.some((e) => e.seq === expect.seq && e.hash.startsWith(expect.hash));
-      if (!matches && !inChain && report.ok) {
-        report.ok = false;
-        report.reason = `anchor #${expect.seq} ${expect.hash.slice(0, 12)} is not in this chain — rolled back or rewritten`;
+      if (inChain) {
+        report.anchoredThrough = expect.seq;
+        report.afterAnchor =
+          report.head.seq === expect.seq ? "nothing"
+          : !sidecarChecked ? "uncovered"
+          : this.signed ? "signed" : "sidecar-unsigned";
+      } else {
+        fail(`anchor #${expect.seq} ${expect.hash.slice(0, 12)} is not in this chain — rolled back or rewritten`);
       }
-    } else if (stored) {
+    } else if (sidecarChecked) {
       report.comparedTo = "head-file";
       report.assurance = this.signed ? "signed" : "sidecar-unsigned";
-      const sigOk = stored.sig === this.#digest(`${stored.seq}:${stored.hash}`);
-      if (!sigOk && report.ok) {
-        report.ok = false;
-        report.reason = `head file signature invalid${this.signed ? " (or wrong key)" : ""}`;
-      } else if ((stored.seq !== report.head.seq || stored.hash !== report.head.hash) && report.ok) {
-        report.ok = false;
-        report.reason = `chain head #${report.head.seq} does not match recorded head #${stored.seq} — truncated or rolled back`;
-      }
     } else if (entries.length) {
       report.comparedTo = "none";
-      if (report.ok) {
-        report.ok = false;
-        report.reason = "no head file — chain is internally consistent but rollback cannot be ruled out; verify against a delivered anchor";
-      }
+      fail("no head file — chain is internally consistent but rollback cannot be ruled out; verify against a delivered anchor");
     }
     return report;
   }

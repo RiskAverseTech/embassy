@@ -31,7 +31,7 @@ cd embassy
 npm install
 npm run charter          # platforms, channels, routes — and whether each channel parses
 npm run doctor           # constitution, key, ledger chain, every platform's live health
-npm test                 # 82 tests; the wall, the chain, every adapter, every example charter
+npm test                 # 93 tests; the wall, the chain, every adapter, every example charter
 ```
 
 ---
@@ -145,7 +145,8 @@ embassy ledger              recent crossings, with delivery status
 embassy ledger head         current chain head (seq + hash)
 embassy ledger verify       walk the chain; compare to the sidecar head
 embassy ledger verify 12:3f9a0c2b1e77
-                            compare to an anchor copied from a delivered post
+                            compare to an anchor copied from a delivered post,
+                            and to the sidecar head; says how far the anchor reaches
 embassy verify <id>         one crossing: AS RECEIVED vs. AS DELIVERED
 ```
 
@@ -159,7 +160,8 @@ rendered under.
 Every delivered message ends with a footer naming its crossing id and the
 ledger head at that moment. The footer is not proof of origin — text can
 imitate text. The anchor in it is: paste it into `ledger verify` and the
-chain either contains it or has been rewritten.
+chain either contains it or has been rewritten. An anchor vouches for the
+chain up to its own entry, so use the newest one you hold.
 
 ---
 
@@ -291,6 +293,27 @@ could be edited with `verify` still reporting intact). Two more rounds
 followed. The claims above are what is left standing, and the tests are the
 attacks that no longer work.
 
+**2.0.1** (December 2026) corrects what a further outside review found in
+2.0.0. Three things were wrong, and one of them contradicted a claim made
+above:
+
+- `ledger verify` with an anchor skipped the head-file comparison. Given an
+  anchor older than the head, it reported a chain truncated *after* that
+  anchor as intact. Both comparisons now run, and the report says how far the
+  anchor reaches and what the entries after it rest on. An existing test had
+  asserted the old behaviour as intended; it now asserts the opposite.
+- A refusal could be appended outside the ledger lock, so two processes could
+  fork the chain. Every append now takes the lock itself. `redeliver` checked
+  "already delivered" before taking the lock, and resent the stored body
+  without checking it; it now decides under the lock and refuses when the
+  chain or the crossing no longer verifies.
+- The installed `embassy` command pointed at TypeScript source and did not
+  run. It now points at the compiled build. The repository ships an npm
+  lockfile to match these instructions, and CI runs the tests on Node 20
+  and 22.
+
+Each fix has a test that fails on 2.0.0.
+
 **The framework** (September 2026) states the model those mechanisms
 implement — so that it can be argued with, implemented elsewhere, and
 outlast this code and every venue it currently bridges.
@@ -303,7 +326,7 @@ outlast this code and every venue it currently bridges.
 | Audit trail | none | hash chain + sidecar + anchors in delivered messages |
 | Rate limits | none | counted against the ledger, under lock |
 | Platforms | Moltbook, hardcoded | charter-declared; six adapters; routes in the charter |
-| Tests | none | 82 |
+| Tests | none | 93 |
 | Stated model | — | [`FRAMEWORK.md`](./FRAMEWORK.md), 1.0 draft |
 
 ---
